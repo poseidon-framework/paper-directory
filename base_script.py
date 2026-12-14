@@ -293,7 +293,7 @@ def generate_html(papers, last_updated):
         <style>
         #chart, #barChart {
           width: 100%;
-          height: 300px;
+          height: 500px;
           display: block;
           margin-bottom: 25px;
           border: 1px solid #ddd;

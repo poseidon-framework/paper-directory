@@ -1,5 +1,5 @@
 const width = 1400;
-const height = 300;
+const height = 500;
 
 // chart selector
 
