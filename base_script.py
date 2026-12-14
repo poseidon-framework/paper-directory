@@ -4,7 +4,6 @@ import requests
 import sys
 from datetime import datetime, timezone
 import os
-import requests
 from jinja2 import Template
 from collections import defaultdict
 import csv
@@ -255,9 +254,8 @@ def generate_html(papers, last_updated):
                         rows[i].style.display = (matchesSearch && matchesFilters) ? "" : "none";
                         nrRows += matchesSearch && matchesFilters;
                     }
-                    let nrRowsSpan = document.getElementById("nrRows");
-                    nrRowsSpan.innerText = nrRows;
                 }
+                document.getElementById("nrRows").innerText = nrRows;
             }
 
             function resetFilters() {
