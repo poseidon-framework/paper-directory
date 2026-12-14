@@ -1,7 +1,9 @@
+import html
 import json
 import re
 import requests
 import sys
+import time
 from datetime import datetime, timezone
 import os
 from jinja2 import Template
@@ -31,20 +33,112 @@ def load_crossref_cache():
             sys.stderr.write("WARNING: Failed to parse crossref_cache.json. Starting with empty cache.\n")
     return {}
 
-def save_crossref_cache(cache):
-    with open(CACHE_FILE, "w", encoding="utf-8") as f:
+def save_crossref_cache(cache, quiet=False):
+    # write to a temporary file first, so an interrupted run can't leave a broken cache
+    tmp_file = CACHE_FILE + ".tmp"
+    with open(tmp_file, "w", encoding="utf-8") as f:
         json.dump(cache, f, indent=2, ensure_ascii=False)
-    print(f"Saved CrossRef cache to {CACHE_FILE}")
+    os.replace(tmp_file, CACHE_FILE)
+    if not quiet:
+        print(f"Saved CrossRef cache to {CACHE_FILE}")
 
 CACHE_FILE = "crossref_cache.json"
 CROSSREF_CACHE = load_crossref_cache()
+
+def fetch_crossref_work(doi):
+    url = f"https://api.crossref.org/works/{doi}"
+    try:
+        response = requests.get(url, timeout=(10, 120))
+        response.raise_for_status()
+        return response.json().get("message", {})
+    except requests.exceptions.RequestException as e:
+        raise RuntimeError(f"CrossRef request failed for {doi}: {e}") from e
+    except ValueError as e:
+        raise RuntimeError(f"CrossRef returned invalid JSON for {doi}: {e}") from e
+
+ABSTRACT_HEADINGS = {"abstract", "summary", "graphical abstract", "one sentence summary"}
+
+def clean_abstract(raw):
+    """Turns a JATS (CrossRef) or HTML (Europe PMC) abstract into plain text,
+    with paragraphs separated by blank lines."""
+    if not raw:
+        return ""
+    text = re.sub(r"<(jats:)?title[^>]*>(.*?)</(jats:)?title>",
+                  lambda m: "" if m.group(2).strip().lower() in ABSTRACT_HEADINGS else f"\n\n{m.group(2)}: ",
+                  raw, flags=re.S | re.I)
+    text = re.sub(r"<h[1-6][^>]*>(.*?)</h[1-6]>",
+                  lambda m: "" if m.group(1).strip().lower() in ABSTRACT_HEADINGS else f"\n\n{m.group(1)}: ",
+                  text, flags=re.S | re.I)
+    text = re.sub(r"</?(jats:)?(p|sec|br)\b[^>]*>", "\n\n", text, flags=re.I)
+    text = html.unescape(re.sub(r"<[^>]+>", "", text))
+    paragraphs = [" ".join(p.split()) for p in text.split("\n\n")]
+    paragraphs = [p for p in paragraphs if p]
+    # merge section headings like "Objectives:" into the following paragraph
+    merged = []
+    for p in paragraphs:
+        if merged and merged[-1].endswith(":") and len(merged[-1]) <= 60:
+            merged[-1] = f"{merged[-1]} {p}"
+        else:
+            merged.append(p)
+    paragraphs = merged
+    if paragraphs and paragraphs[0].lower().rstrip(":.") in ABSTRACT_HEADINGS:
+        paragraphs = paragraphs[1:]
+    if paragraphs:
+        first_word = paragraphs[0].split(" ", 1)
+        if first_word[0] in ("Abstract", "Summary") and len(first_word) > 1 and first_word[1][:1].isupper():
+            paragraphs[0] = first_word[1]
+    return "\n\n".join(paragraphs)
+
+def fetch_europepmc_abstract(doi, attempts=5):
+    """Returns the abstract, "" if Europe PMC has none, or None if the request failed."""
+    url = "https://www.ebi.ac.uk/europepmc/webservices/rest/search"
+    params = {"query": f'DOI:"{doi}"', "resultType": "core", "format": "json"}
+    for attempt in range(attempts):
+        try:
+            response = requests.get(url, params=params, timeout=(10, 120))
+            response.raise_for_status()
+            results = response.json().get("resultList", {}).get("result", [])
+            break
+        except (requests.exceptions.RequestException, ValueError) as e:
+            if attempt == attempts - 1:
+                sys.stderr.write(f"WARNING: Europe PMC request failed for {doi}, will retry on the next run: {e}\n")
+                return None
+            time.sleep(2 ** attempt)
+    for result in results:
+        if result.get("doi", "").lower() == doi and result.get("abstractText"):
+            return clean_abstract(result["abstractText"])
+    return ""
+
+def get_abstract(doi, crossref_data):
+    """Abstract from supplementary.json, CrossRef, or Europe PMC, in that order.
+    None means the lookup failed and should be retried."""
+    supplementary = SUPPLEMENTARY_METADATA.get(doi, {}).get("abstract")
+    if supplementary:
+        return supplementary
+    abstract = clean_abstract(crossref_data.get("abstract"))
+    if len(abstract) >= 300:
+        return abstract
+    # missing, or only a one-sentence teaser (e.g. Science Advances): try Europe PMC
+    europepmc_abstract = fetch_europepmc_abstract(doi)
+    if europepmc_abstract is None:
+        return abstract or None
+    return europepmc_abstract if len(europepmc_abstract) > len(abstract) else abstract
 
 def get_crossref_metadata(doi, index, total):
 
     # Return cached metadata if available
     if doi in CROSSREF_CACHE:
-        print(f"({index + 1} / {total}) Using cached metadata for {doi}")
-        return CROSSREF_CACHE[doi]
+        metadata = CROSSREF_CACHE[doi]
+        if "abstract" not in metadata:
+            # cache entries without an abstract lookup yet: fill in only the abstract
+            print(f"({index + 1} / {total}) Gathering abstract for {doi}")
+            abstract = get_abstract(doi, fetch_crossref_work(doi))
+            if abstract is not None:
+                metadata["abstract"] = abstract
+                save_crossref_cache(CROSSREF_CACHE, quiet=True)
+        else:
+            print(f"({index + 1} / {total}) Using cached metadata for {doi}")
+        return metadata
 
     print(f"({index + 1} / {total}) Gathering metadata for {doi}")
 
@@ -60,18 +154,7 @@ def get_crossref_metadata(doi, index, total):
     }
 
     #Query CrossRef to fill missing values
-    url = f"https://api.crossref.org/works/{doi}"
-
-    try:
-        response = requests.get(url, timeout=(10, 120))
-        response.raise_for_status()
-        data = response.json().get("message", {})
-
-    except requests.exceptions.RequestException as e:
-        raise RuntimeError(f"CrossRef request failed for {doi}: {e}") from e
-
-    except ValueError as e:
-        raise RuntimeError(f"CrossRef returned invalid JSON for {doi}: {e}") from e
+    data = fetch_crossref_work(doi)
 
     if metadata["title"] is None:
         metadata["title"] = data.get("title", [None])[0]
@@ -100,7 +183,14 @@ def get_crossref_metadata(doi, index, total):
 
     metadata = {k: (v if v else get_default_value(k)) for k, v in metadata.items()}
 
+    # "" when no abstract is available, so that it is not requested again;
+    # left out when the lookup failed, so that the next run retries it
+    abstract = get_abstract(doi, data)
+    if abstract is not None:
+        metadata["abstract"] = abstract
+
     CROSSREF_CACHE[doi] = metadata
+    save_crossref_cache(CROSSREF_CACHE, quiet=True)
 
     return metadata
 
@@ -209,8 +299,43 @@ def generate_html(papers, last_updated):
         <title>Paper Directory</title>
         <link rel="stylesheet" href="{{ stylesheet_filename }}">
         <style>
-            table { width: 100%; border-collapse: collapse; }
-            th, td { padding: 8px; border: 1px solid #ddd; text-align: left; }
+            #paperList details.paper {
+                margin: 0;
+                padding: 0.5rem 0;
+            }
+            #paperList details.paper summary {
+                line-height: 1.35;
+            }
+            #paperList .paper-title {
+                font-weight: 600;
+            }
+            #paperList .paper-meta {
+                display: block;
+                font-size: 0.8em;
+                color: var(--pico-muted-color);
+                margin-top: 0.2rem;
+            }
+            #paperList .badge {
+                display: inline-block;
+                font-size: 0.85em;
+                padding: 0 0.4em;
+                margin-left: 0.3em;
+                border: 1px solid var(--pico-primary);
+                border-radius: 0.25rem;
+                color: var(--pico-primary);
+            }
+            #paperList .paper-body {
+                font-size: 0.85em;
+                padding: 0.5rem 0 0.5rem 1rem;
+                border-left: 2px solid var(--pico-muted-border-color);
+            }
+            #paperList .paper-body p {
+                margin-bottom: 0.6rem;
+            }
+            #paperList .no-abstract {
+                color: var(--pico-muted-color);
+                font-style: italic;
+            }
             .last-updated {
                 font-size: 0.75em;
                 margin-top: -0.7rem;
@@ -223,38 +348,29 @@ def generate_html(papers, last_updated):
                 let aadrFilter = document.getElementById("aadrFilter").value;
                 let minotaurFilter = document.getElementById("minotaurFilter").value;
 
-                let table = document.getElementById("paperTable");
-                let rows = table.getElementsByTagName("tr");
+                let papers = document.querySelectorAll("#paperList details.paper");
 
                 let nrRows = 0;
-                for (let i = 1; i < rows.length; i++) {
-                    let titleCell = rows[i].getElementsByTagName("td")[1]; // Title column
-                    let authorCell = rows[i].getElementsByTagName("td")[4]; // Author column
-                    let communityCell = rows[i].getElementsByTagName("td")[6]; // Community Archive column
-                    let aadrCell = rows[i].getElementsByTagName("td")[7]; // AADR Archive column
-                    let minotaurCell = rows[i].getElementsByTagName("td")[8]; // Minotaur Archive column
+                papers.forEach(paper => {
+                    let titleText = paper.querySelector(".paper-title").textContent.toLowerCase();
+                    let authorText = paper.dataset.author.toLowerCase();
+                    let abstractElement = paper.querySelector(".paper-abstract");
+                    let abstractText = abstractElement ? abstractElement.textContent.toLowerCase() : "";
 
-                    if (titleCell && authorCell && communityCell && aadrCell && minotaurCell) {
-                        let titleText = titleCell.textContent.toLowerCase();
-                        let authorText = authorCell.textContent.toLowerCase();
-                        let communityText = communityCell.textContent.trim();
-                        let aadrText = aadrCell.textContent.trim();
-                        let minotaurText = minotaurCell.textContent.trim();
+                    // Apply search filter (title, author or abstract must match)
+                    let matchesSearch = titleText.includes(input) || authorText.includes(input) || abstractText.includes(input);
 
-                        // Apply search filter (title or author must match)
-                        let matchesSearch = titleText.includes(input) || authorText.includes(input);
+                    // Apply archive filters using logical AND
+                    let matchesFilters =
+                        (communityFilter === "all" || communityFilter === paper.dataset.community) &&
+                        (aadrFilter === "all" || aadrFilter === paper.dataset.aadr) &&
+                        (minotaurFilter === "all" || minotaurFilter === paper.dataset.minotaur);
 
-                        // Apply archive filters using logical AND
-                        let matchesFilters =
-                            (communityFilter === "all" || (communityFilter === "✔" && communityText === "✔") || (communityFilter === "✘" && communityText === "✘")) &&
-                            (aadrFilter === "all" || (aadrFilter === "✔" && aadrText === "✔") || (aadrFilter === "✘" && aadrText === "✘")) &&
-                            (minotaurFilter === "all" || (minotaurFilter === "✔" && minotaurText === "✔") || (minotaurFilter === "✘" && minotaurText === "✘"));
-
-                        // Show or hide row based on both search and filter conditions
-                        rows[i].style.display = (matchesSearch && matchesFilters) ? "" : "none";
-                        nrRows += matchesSearch && matchesFilters;
-                    }
-                }
+                    // Show or hide paper based on both search and filter conditions
+                    let visible = matchesSearch && matchesFilters;
+                    paper.style.display = visible ? "" : "none";
+                    nrRows += visible;
+                });
                 document.getElementById("nrRows").innerText = nrRows;
             }
 
@@ -350,39 +466,47 @@ def generate_html(papers, last_updated):
                 </select>
                 <button onclick="resetFilters()">Reset Filters</button>
             </details>
-            <input type="text" id="searchInput" onkeyup="filterTable()" placeholder="Type to search by title or author...">
+            <input type="text" id="searchInput" onkeyup="filterTable()" placeholder="Type to search by title, author or abstract...">
         </div>
 
         <p><span id="nrRows">?</span> papers selected</p>
 
-        <table id="paperTable" style="font-size: 0.7em;">
-            <tr>
-                <th>DOI</th>
-                <th>Title</th>
-                <th>Year</th>
-                <th>Journal</th>
-                <th>First Author</th>
-                <th>Publication Date</th>
-                <th>Community Archive</th>
-                <th>AADR Archive</th>
-                <th>Minotaur Archive</th>
-                <th><em data-tooltip="Human WGS aDNA samples. May be inaccurate." data-placement="left"># aDNA samples</em></th>
-            </tr>
+        <div id="paperList">
             {% for paper in papers %}
-            <tr>
-                <td><a href="{{ paper.doi_link }}" target="_blank">{{ paper.doi }}</a></td>
-                <td>{{ paper.title }}</td>
-                <td>{{ paper.year }}</td>
-                <td>{{ paper.journal }}</td>
-                <td>{{ paper.first_author }}</td>
-                <td>{{ paper.date }}</td>
-                <td>{{ '✔' if 'community-archive' in paper.archives else '✘' }}</td>
-                <td>{{ '✔' if 'aadr-archive' in paper.archives else '✘' }}</td>
-                <td>{{ '✔' if 'minotaur-archive' in paper.archives else '✘' }}</td>
-                <td>{{ paper.nr_adna_samples }}</td>
-            </tr>
+            <details class="paper"
+                     data-author="{{ paper.first_author|e }}"
+                     data-community="{{ '✔' if 'community-archive' in paper.archives else '✘' }}"
+                     data-aadr="{{ '✔' if 'aadr-archive' in paper.archives else '✘' }}"
+                     data-minotaur="{{ '✔' if 'minotaur-archive' in paper.archives else '✘' }}">
+                <summary>
+                    <span class="paper-title">{{ paper.title }}</span>
+                    <span class="paper-meta">
+                        {{ paper.first_author }} · {{ paper.journal }} · {{ paper.year }} · {{ paper.nr_adna_samples }} aDNA samples
+                        {%- if 'community-archive' in paper.archives %}<span class="badge">Community</span>{% endif %}
+                        {%- if 'aadr-archive' in paper.archives %}<span class="badge">AADR</span>{% endif %}
+                        {%- if 'minotaur-archive' in paper.archives %}<span class="badge">Minotaur</span>{% endif %}
+                    </span>
+                </summary>
+                <div class="paper-body">
+                    <p>
+                        <a href="{{ paper.doi_link }}" target="_blank">{{ paper.doi }}</a> · published {{ paper.date }}<br>
+                        <em data-tooltip="Human WGS aDNA samples. May be inaccurate." data-placement="right">aDNA samples</em>: {{ paper.nr_adna_samples }}
+                        · Community Archive {{ '✔' if 'community-archive' in paper.archives else '✘' }}
+                        · AADR Archive {{ '✔' if 'aadr-archive' in paper.archives else '✘' }}
+                        · Minotaur Archive {{ '✔' if 'minotaur-archive' in paper.archives else '✘' }}
+                    </p>
+                    {% if paper.abstract %}
+                    <div class="paper-abstract">
+                    {% for paragraph in paper.abstract.split("\\n\\n") %}<p>{{ paragraph|e }}</p>
+                    {% endfor %}
+                    </div>
+                    {% else %}
+                    <p class="no-abstract">No abstract available.</p>
+                    {% endif %}
+                </div>
+            </details>
             {% endfor %}
-        </table>
+        </div>
 
         <footer style="border-top: 1px solid; padding: 1em; border-color: #727B8A;">
           <div style="float: right; font-size: 0.7em;">
