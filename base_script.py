@@ -118,7 +118,7 @@ def get_default_value(field):
 # Fetch bibliography from Poseidon
 def fetch_poseidon_bibliography(archive_name):
     print(f"Fetching DOI data from {archive_name}...")
-    url = f"http://server.poseidon-adna.org/bibliography?archive={archive_name}"
+    url = f"https://server.poseidon-adna.org/bibliography?archive={archive_name}"
     try:
         response = requests.get(url, timeout=(10, 120))
         response.raise_for_status()
