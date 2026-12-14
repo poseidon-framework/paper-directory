@@ -408,7 +408,7 @@ def generate_html(papers, last_updated):
 
     # Save CSV file
     with open(csv_file, "w", newline="", encoding="utf-8") as f:
-        writer = csv.writer(f)
+        writer = csv.writer(f, lineterminator="\n")
         writer.writerow([
             "doi", "title", "year", "journal",
             "first_author", "publication_date",
@@ -418,7 +418,7 @@ def generate_html(papers, last_updated):
         for paper in papers:
             writer.writerow([
                 paper["doi"],
-                paper["title"],
+                " ".join(str(paper["title"]).split()),
                 paper["year"],
                 paper["journal"],
                 paper["first_author"],
